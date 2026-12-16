@@ -1,0 +1,77 @@
+name: Verify Cloud Run Callback
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  id-token: write
+
+env:
+  GCP_PROJECT_ID: gen-lang-client-0776731285
+  CLOUD_RUN_SERVICE: robo5-admin-broker
+  CLOUD_RUN_REGION: us-west1
+
+jobs:
+  verify:
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Authenticate to Google Cloud with GitHub OIDC
+        id: google-auth
+        uses: google-github-actions/auth@v3
+        with:
+          project_id: ${{ env.GCP_PROJECT_ID }}
+          workload_identity_provider: ${{ vars.ROBO5_WIF_PROVIDER }}
+          service_account: ${{ vars.ROBO5_CALLBACK_SERVICE_ACCOUNT }}
+          token_format: id_token
+          id_token_audience: ${{ vars.ROBO5_PUBLICATION_CALLBACK_AUDIENCE }}
+          id_token_include_email: true
+
+      - name: Resolve Cloud Run URL
+        id: service-url
+        shell: bash
+        run: |
+          set -euo pipefail
+          url="$(gcloud run services describe "$CLOUD_RUN_SERVICE" \
+            --project="$GCP_PROJECT_ID" \
+            --region="$CLOUD_RUN_REGION" \
+            --format='value(status.url)')"
+          test -n "$url"
+          echo "url=$url" >> "$GITHUB_OUTPUT"
+
+      - name: Verify unauthenticated access is blocked
+        shell: bash
+        env:
+          CLOUD_RUN_URL: ${{ steps.service-url.outputs.url }}
+        run: |
+          set -euo pipefail
+          status="$(curl --silent --show-error --output /dev/null --write-out '%{http_code}' \
+            --max-time 30 "$CLOUD_RUN_URL/api/health")"
+          case "$status" in
+            401|403) ;;
+            *)
+              echo "Unauthenticated Cloud Run request was not blocked: HTTP $status"
+              exit 1
+              ;;
+          esac
+
+      - name: Verify authenticated health request
+        shell: bash
+        env:
+          CLOUD_RUN_URL: ${{ steps.service-url.outputs.url }}
+          CLOUD_RUN_ID_TOKEN: ${{ steps.google-auth.outputs.id_token }}
+        run: |
+          set -euo pipefail
+          response_file="$(mktemp)"
+          trap 'rm -f "$response_file"' EXIT
+          status="$(curl --silent --show-error --output "$response_file" --write-out '%{http_code}' \
+            --header "X-Serverless-Authorization: Bearer $CLOUD_RUN_ID_TOKEN" \
+            --max-time 30 "$CLOUD_RUN_URL/api/health")"
+          test "$status" = "200"
+          node -e "const fs=require('fs'); const value=JSON.parse(fs.readFileSync(process.argv[1],'utf8')); if(value.status!=='ok' || value.service!=='robo5-admin-broker') process.exit(1);" "$response_file"
+          echo 'Authenticated Cloud Run health check passed.'
