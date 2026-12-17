@@ -1,6 +1,7 @@
 import { NextResponse } from 'next/server';
-import { createSign } from 'crypto';
 import firebaseConfig from '../../../../../firebase-applet-config.json';
+import { getFirestoreServerAccessToken } from '../../../../../src/lib/server-google-auth';
+import { getAuthErrorStatus, requireAdminRequest } from '../../../../../src/lib/admin-server-auth';
 
 type FirestoreDocument = {
   name?: string;
@@ -14,37 +15,42 @@ type FirestoreAdminConfig = {
   privateKey: string;
 };
 
-const FIRESTORE_SCOPE = 'https://www.googleapis.com/auth/datastore';
 const FIRESTORE_BASE_URL = 'https://firestore.googleapis.com/v1';
+const FIRESTORE_EMULATOR_BASE_URL = 'http://127.0.0.1:38180/v1';
 
-let cachedAccessToken: { token: string; expiresAt: number } | null = null;
+
+function isAdminApiEmulatorMode() {
+  return process.env.ROBO5_EMULATOR_MODE === 'true'
+    && process.env.NEXT_PUBLIC_FIREBASE_PROJECT_ID === 'robo5-admin-emulator'
+    && process.env.NEXT_PUBLIC_FIREBASE_DATABASE_ID === 'robo5-admin-emulator';
+}
+
+function getFirestoreBaseUrl() {
+  return isAdminApiEmulatorMode() ? FIRESTORE_EMULATOR_BASE_URL : FIRESTORE_BASE_URL;
+}
 
 function getFirestoreAdminConfig(): FirestoreAdminConfig {
-  const projectId = firebaseConfig.projectId || process.env.FIREBASE_PROJECT_ID;
-  const databaseId = firebaseConfig.firestoreDatabaseId || '(default)';
+  const projectId = isAdminApiEmulatorMode() ? 'robo5-admin-emulator' : firebaseConfig.projectId || process.env.FIREBASE_PROJECT_ID;
+  const databaseId = isAdminApiEmulatorMode() ? 'robo5-admin-emulator' : firebaseConfig.firestoreDatabaseId || '(default)';
   const clientEmail = process.env.FIREBASE_CLIENT_EMAIL;
   const privateKey = process.env.FIREBASE_PRIVATE_KEY;
 
   if (!projectId) {
     throw new Error('FIREBASE_PROJECT_ID is required for Firestore backup access.');
   }
-  if (!clientEmail) {
+  if (!clientEmail && !isAdminApiEmulatorMode() && process.env.ROBO5_AUTH_MODE !== 'adc') {
     throw new Error('FIREBASE_CLIENT_EMAIL is required for Firestore backup access.');
   }
-  if (!privateKey) {
+  if (!privateKey && !isAdminApiEmulatorMode() && process.env.ROBO5_AUTH_MODE !== 'adc') {
     throw new Error('FIREBASE_PRIVATE_KEY is required for Firestore backup access.');
   }
 
   return {
     projectId,
     databaseId,
-    clientEmail,
-    privateKey: privateKey.replace(/\\n/g, '\n'),
+    clientEmail: clientEmail || 'emulator-client@example.test',
+    privateKey: privateKey ? privateKey.replace(/\\n/g, '\n') : '',
   };
-}
-
-function base64Url(input: Buffer | string) {
-  return Buffer.from(input).toString('base64').replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/g, '');
 }
 
 function fromFirestoreValue(value: any): any {
@@ -109,60 +115,8 @@ function fromFirestoreDocument(document: FirestoreDocument) {
 }
 
 async function getAccessToken() {
-  if (cachedAccessToken && cachedAccessToken.expiresAt > Date.now()) {
-    return cachedAccessToken.token;
-  }
-
-  const { clientEmail, privateKey } = getFirestoreAdminConfig();
-  const now = Math.floor(Date.now() / 1000);
-  const header = { alg: 'RS256', typ: 'JWT' };
-  const claim = {
-    iss: clientEmail,
-    scope: FIRESTORE_SCOPE,
-    aud: 'https://oauth2.googleapis.com/token',
-    iat: now,
-    exp: now + 3600,
-  };
-  const encodedHeader = base64Url(JSON.stringify(header));
-  const encodedClaim = base64Url(JSON.stringify(claim));
-  const unsignedToken = `${encodedHeader}.${encodedClaim}`;
-
-  const signer = createSign('RSA-SHA256');
-  signer.update(unsignedToken);
-  signer.end();
-  const signature = signer.sign(privateKey);
-  const jwt = `${unsignedToken}.${base64Url(signature)}`;
-
-  const response = await fetch('https://oauth2.googleapis.com/token', {
-    method: 'POST',
-    headers: {
-      'Content-Type': 'application/x-www-form-urlencoded',
-    },
-    body: new URLSearchParams({
-      grant_type: 'urn:ietf:params:oauth:grant-type:jwt-bearer',
-      assertion: jwt,
-    }).toString(),
-  });
-
-  if (!response.ok) {
-    const errorText = await response.text();
-    throw new Error(`Firestore auth token request failed (${response.status}): ${errorText || response.statusText}`);
-  }
-
-  const data = await response.json();
-  const token = data.access_token as string | undefined;
-  const expiresIn = Number(data.expires_in || 3600);
-
-  if (!token) {
-    throw new Error('Firestore auth token response did not include access_token.');
-  }
-
-  cachedAccessToken = {
-    token,
-    expiresAt: Date.now() + Math.max(expiresIn - 60, 60) * 1000,
-  };
-
-  return token;
+  if (isAdminApiEmulatorMode()) return 'owner';
+  return getFirestoreServerAccessToken();
 }
 
 async function firestoreRequest(path: string, init: RequestInit = {}) {
@@ -173,7 +127,7 @@ async function firestoreRequest(path: string, init: RequestInit = {}) {
     headers.set('Content-Type', 'application/json');
   }
 
-  const response = await fetch(`${FIRESTORE_BASE_URL}/${path}`, {
+  const response = await fetch(`${getFirestoreBaseUrl()}/${path}`, {
     ...init,
     headers,
   });
@@ -228,8 +182,9 @@ function buildBackupFilename(date = new Date()) {
   return `firestore-posts-backup-${year}${month}${day}-${hours}${minutes}${seconds}.json`;
 }
 
-export async function GET() {
+export async function GET(request: Request) {
   try {
+    await requireAdminRequest(request);
     const posts = await listFirestorePosts();
     const exportedAt = new Date().toISOString();
     const body = {
@@ -256,7 +211,7 @@ export async function GET() {
         success: false,
         error: error instanceof Error ? error.message : String(error),
       },
-      { status: 500 }
+      { status: getAuthErrorStatus(error) }
     );
   }
 }

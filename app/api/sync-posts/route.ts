@@ -5,6 +5,13 @@ import fs from 'fs';
 import path from 'path';
 
 export async function POST(request: Request) {
+  if (process.env.ROBO5_DISABLE_SYNC_POSTS === 'true') {
+    return NextResponse.json(
+      { success: false, error: 'This legacy endpoint is disabled.' },
+      { status: 410 },
+    );
+  }
+
   try {
     const q = query(collection(db, 'posts'), where('status', '==', 'published'));
     const querySnapshot = await getDocs(q);

@@ -1,7 +1,25 @@
 import { NextResponse } from 'next/server';
-import { createSign } from 'crypto';
 import firebaseConfig from '../../../../firebase-applet-config.json';
+import { getFirestoreServerAccessToken } from '../../../../src/lib/server-google-auth';
 import { buildSearchIndex, buildSearchToken } from '../../../../src/lib/admin-search';
+import {
+  applyPostWithSlugLockTransaction,
+  deletePostWithSlugLockTransaction,
+} from '../../../../src/lib/firestore-restore-transaction';
+import {
+  getNextPendingPublicationDate,
+  shouldDispatchImmediatePublication,
+  type PublicationState,
+} from '../../../../src/lib/admin-publication-broker';
+import {
+  createPersistedPublicationRecord,
+  claimPublicationRecord,
+  createPublicationRecordIfAbsent,
+  getPublicationRecord,
+  isActivePublicationState,
+  updatePublicationRecord,
+  type PersistedPublicationRecord,
+} from '../../../../src/lib/admin-publication-store';
 
 type FirestoreValue =
   | { stringValue: string }
@@ -44,35 +62,50 @@ type PublishWorkflowConfig = {
   token: string | undefined;
 };
 
-const FIRESTORE_SCOPE = 'https://www.googleapis.com/auth/datastore';
 const FIRESTORE_BASE_URL = 'https://firestore.googleapis.com/v1';
 const IDENTITY_TOOLKIT_BASE_URL = 'https://identitytoolkit.googleapis.com/v1';
-const ADMIN_UID = 'Jg6IVXTLOCLlLRU7EzHZGTQMXb52';
-const ADMIN_EMAIL = 'luganopizza@gmail.com';
+const FIRESTORE_EMULATOR_BASE_URL = 'http://127.0.0.1:38180/v1';
+const IDENTITY_TOOLKIT_EMULATOR_BASE_URL = 'http://127.0.0.1:39299/identitytoolkit.googleapis.com/v1';
 
-let cachedAccessToken: { token: string; expiresAt: number } | null = null;
+function isAdminApiEmulatorMode() {
+  return process.env.ROBO5_EMULATOR_MODE === 'true'
+    && process.env.NEXT_PUBLIC_FIREBASE_PROJECT_ID === 'robo5-admin-emulator'
+    && process.env.NEXT_PUBLIC_FIREBASE_DATABASE_ID === 'robo5-admin-emulator';
+}
+
+function getFirestoreBaseUrl() {
+  return isAdminApiEmulatorMode() ? FIRESTORE_EMULATOR_BASE_URL : FIRESTORE_BASE_URL;
+}
+
+function getIdentityToolkitBaseUrl() {
+  return isAdminApiEmulatorMode() ? IDENTITY_TOOLKIT_EMULATOR_BASE_URL : IDENTITY_TOOLKIT_BASE_URL;
+}
 
 function getFirestoreAdminConfig(): FirestoreAdminConfig {
-  const projectId = firebaseConfig.projectId || process.env.FIREBASE_PROJECT_ID;
-  const databaseId = firebaseConfig.firestoreDatabaseId || '(default)';
+  const projectId = isAdminApiEmulatorMode()
+    ? 'robo5-admin-emulator'
+    : firebaseConfig.projectId || process.env.FIREBASE_PROJECT_ID;
+  const databaseId = isAdminApiEmulatorMode()
+    ? 'robo5-admin-emulator'
+    : firebaseConfig.firestoreDatabaseId || '(default)';
   const clientEmail = process.env.FIREBASE_CLIENT_EMAIL;
   const privateKey = process.env.FIREBASE_PRIVATE_KEY;
 
   if (!projectId) {
     throw new Error('FIREBASE_PROJECT_ID is required for Firestore admin access.');
   }
-  if (!clientEmail) {
+  if (!clientEmail && !isAdminApiEmulatorMode() && process.env.ROBO5_AUTH_MODE !== 'adc') {
     throw new Error('FIREBASE_CLIENT_EMAIL is required for Firestore admin access.');
   }
-  if (!privateKey) {
+  if (!privateKey && !isAdminApiEmulatorMode() && process.env.ROBO5_AUTH_MODE !== 'adc') {
     throw new Error('FIREBASE_PRIVATE_KEY is required for Firestore admin access.');
   }
 
   return {
     projectId,
     databaseId,
-    clientEmail,
-    privateKey: privateKey.replace(/\\n/g, '\n'),
+    clientEmail: clientEmail || 'emulator-client@example.test',
+    privateKey: privateKey ? privateKey.replace(/\\n/g, '\n') : '',
   };
 }
 
@@ -84,10 +117,6 @@ function getPublishWorkflowConfig(): PublishWorkflowConfig {
     branch: process.env.GITHUB_BRANCH || 'main',
     token: process.env.GITHUB_TOKEN,
   };
-}
-
-function base64Url(input: Buffer | string) {
-  return Buffer.from(input).toString('base64').replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/g, '');
 }
 
 function normalizeTimestampInput(value: any): string | null {
@@ -230,8 +259,6 @@ function fromFirestoreDocument(document: FirestoreDocument) {
     data[key] = fromFirestoreValue(value);
   }
 
-  console.log("DECODE RESULT", data);
-
   if (!data.id && document.name) {
     data.id = document.name.split('/').pop() || data.id;
   }
@@ -249,23 +276,31 @@ function normalizePostDocument(post: Record<string, any>) {
 
 function getCollectionPath() {
   const { projectId, databaseId } = getFirestoreAdminConfig();
-  return `${FIRESTORE_BASE_URL}/projects/${projectId}/databases/${databaseId}/documents/posts`;
+  return `${getFirestoreBaseUrl()}/projects/${projectId}/databases/${databaseId}/documents/posts`;
 }
 
 type PublishDispatchResult = {
   ok: boolean;
-  reason: 'dispatched' | 'missing_github_token' | 'github_http_error' | 'dispatch_exception';
+  reason: 'dispatched' | 'mock_dispatched' | 'not_required' | 'missing_github_token' | 'github_http_error' | 'dispatch_exception';
 };
 
 type PendingPublicationMarkerResult = {
   ok: boolean;
-  reason: 'updated' | 'unchanged' | 'missing_github_token' | 'github_http_error' | 'marker_exception';
+  reason: 'updated' | 'cleared' | 'unchanged' | 'missing_github_token' | 'github_http_error' | 'marker_exception';
 };
 
 const PENDING_PUBLICATION_MARKER_PATH = '.github/pending-publication.json';
 
 async function dispatchPublishWorkflow(trigger: 'save' | 'delete', docId: string): Promise<PublishDispatchResult> {
   const { owner, repo, workflowFile, branch, token } = getPublishWorkflowConfig();
+
+  if (process.env.ROBO5_PUBLICATION_MODE === 'mock') {
+    if (process.env.NODE_ENV === 'production' || process.env.ROBO5_EMULATOR_MODE !== 'true') {
+      throw new Error('Mock publication mode is only available in a non-production emulator session.');
+    }
+    console.info('MOCK PUBLISH WORKFLOW DISPATCH', { trigger, docId });
+    return { ok: true, reason: 'mock_dispatched' };
+  }
 
   if (!token) {
     console.warn('PUBLISH WORKFLOW DISPATCH WARNING', {
@@ -327,8 +362,16 @@ async function dispatchPublishWorkflow(trigger: 'save' | 'delete', docId: string
   }
 }
 
-async function updatePendingPublicationMarker(nextPublishDate: string): Promise<PendingPublicationMarkerResult> {
+async function updatePendingPublicationMarker(nextPublishDate: string | null): Promise<PendingPublicationMarkerResult> {
   const { owner, repo, branch, token } = getPublishWorkflowConfig();
+
+  if (process.env.ROBO5_PUBLICATION_MODE === 'mock') {
+    if (process.env.NODE_ENV === 'production' || process.env.ROBO5_EMULATOR_MODE !== 'true') {
+      throw new Error('Mock publication mode is only available in a non-production emulator session.');
+    }
+    console.info('MOCK PENDING PUBLICATION MARKER', { nextPublishDate });
+    return { ok: true, reason: nextPublishDate ? 'updated' : 'cleared' };
+  }
 
   if (!token) {
     console.warn('PENDING PUBLICATION MARKER WARNING', {
@@ -379,7 +422,39 @@ async function updatePendingPublicationMarker(nextPublishDate: string): Promise<
     const candidateDate = normalizeTimestampInput(nextPublishDate);
     const currentDate = currentNextPublishDate ? new Date(currentNextPublishDate) : null;
     const candidate = candidateDate ? new Date(candidateDate) : null;
-    if (!candidate || (currentDate && !Number.isNaN(currentDate.getTime()) && currentDate <= candidate)) {
+    if (!candidate && !sha) {
+      return { ok: true, reason: 'unchanged' };
+    }
+
+    if (!candidate && sha) {
+      const deleteResponse = await fetch(contentsUrl, {
+        method: 'DELETE',
+        headers: {
+          ...headers,
+          'Content-Type': 'application/json',
+        },
+        body: JSON.stringify({
+          message: 'chore(sync): clear pending publication marker',
+          sha,
+          branch,
+        }),
+      });
+      if (!deleteResponse.ok) {
+        const errorText = await deleteResponse.text();
+        console.warn('PENDING PUBLICATION MARKER WARNING', {
+          reason: 'GitHub marker delete failed',
+          owner,
+          repo,
+          branch,
+          status: deleteResponse.status,
+          error: errorText || deleteResponse.statusText,
+        });
+        return { ok: false, reason: 'github_http_error' };
+      }
+      return { ok: true, reason: 'cleared' };
+    }
+
+    if (currentDate && !Number.isNaN(currentDate.getTime()) && currentDate.getTime() === candidate!.getTime()) {
       return { ok: true, reason: 'unchanged' };
     }
 
@@ -537,65 +612,11 @@ async function assertUniqueSlug(slug: string, currentDocId: string) {
   }
 }
 
-function createSignedJwt() {
-  const { clientEmail, privateKey } = getFirestoreAdminConfig();
-  const now = Math.floor(Date.now() / 1000);
-  const header = {
-    alg: 'RS256',
-    typ: 'JWT',
-  };
-  const payload = {
-    iss: clientEmail,
-    scope: FIRESTORE_SCOPE,
-    aud: 'https://oauth2.googleapis.com/token',
-    iat: now,
-    exp: now + 3600,
-  };
-
-  const unsignedToken = `${base64Url(JSON.stringify(header))}.${base64Url(JSON.stringify(payload))}`;
-  const signer = createSign('RSA-SHA256');
-  signer.update(unsignedToken);
-  signer.end();
-  const signature = signer.sign(privateKey);
-  return `${unsignedToken}.${base64Url(signature)}`;
-}
-
 async function getAccessToken() {
-  if (cachedAccessToken && cachedAccessToken.expiresAt > Date.now()) {
-    return cachedAccessToken.token;
+  if (isAdminApiEmulatorMode()) {
+    return 'owner';
   }
-
-  const jwt = createSignedJwt();
-  const response = await fetch('https://oauth2.googleapis.com/token', {
-    method: 'POST',
-    headers: {
-      'Content-Type': 'application/x-www-form-urlencoded',
-    },
-    body: new URLSearchParams({
-      grant_type: 'urn:ietf:params:oauth:grant-type:jwt-bearer',
-      assertion: jwt,
-    }),
-  });
-
-  if (!response.ok) {
-    const errorText = await response.text();
-    throw new Error(`Firestore auth token request failed (${response.status}): ${errorText || response.statusText}`);
-  }
-
-  const data = await response.json();
-  const token = data.access_token as string | undefined;
-  const expiresIn = Number(data.expires_in || 3600);
-
-  if (!token) {
-    throw new Error('Firestore auth token response did not include access_token.');
-  }
-
-  cachedAccessToken = {
-    token,
-    expiresAt: Date.now() + Math.max(expiresIn - 60, 60) * 1000,
-  };
-
-  return token;
+  return getFirestoreServerAccessToken();
 }
 
 async function firestoreRequest(path: string, init: RequestInit = {}) {
@@ -606,7 +627,7 @@ async function firestoreRequest(path: string, init: RequestInit = {}) {
     headers.set('Content-Type', 'application/json');
   }
 
-  const response = await fetch(`${FIRESTORE_BASE_URL}/${path}`, {
+  const response = await fetch(`${getFirestoreBaseUrl()}/${path}`, {
     ...init,
     headers,
   });
@@ -635,7 +656,7 @@ function getBearerToken(request: Request) {
 
 async function verifyFirebaseIdToken(idToken: string) {
   const response = await fetch(
-    `${IDENTITY_TOOLKIT_BASE_URL}/accounts:lookup?key=${encodeURIComponent(firebaseConfig.apiKey)}`,
+    `${getIdentityToolkitBaseUrl()}/accounts:lookup?key=${encodeURIComponent(isAdminApiEmulatorMode() ? 'demo-api-key' : firebaseConfig.apiKey)}`,
     {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
@@ -661,14 +682,6 @@ async function verifyFirebaseIdToken(idToken: string) {
 }
 
 async function isFirebaseAdmin(user: { uid: string; email: string; emailVerified: boolean }) {
-  if (user.uid === ADMIN_UID) {
-    return true;
-  }
-
-  if (user.email === ADMIN_EMAIL && user.emailVerified) {
-    return true;
-  }
-
   const { projectId, databaseId } = getFirestoreAdminConfig();
   try {
     const response = await firestoreRequest(
@@ -868,17 +881,10 @@ async function listFirestorePosts(options: ListFirestorePostsOptions = {}): Prom
 
     const payload = await response.json();
     const documents: FirestoreDocument[] = Array.isArray(payload.documents) ? payload.documents : [];
-    console.log('REST DOCUMENT COUNT', documents.length);
     for (const document of documents) {
-      console.log('LOOP DOCUMENT', document.name);
-      console.log('BEFORE FROM FIRESTORE');
       const decoded = fromFirestoreDocument(document);
-      console.log('AFTER FROM FIRESTORE', decoded);
-      console.log('BEFORE NORMALIZE');
       const normalized = normalizePostDocument(decoded);
-      console.log('AFTER NORMALIZE', normalized);
       posts.push(normalized);
-      console.log('POSTS PUSHED', posts.length);
     }
     pageToken = payload.nextPageToken;
   } while (pageToken);
@@ -982,40 +988,175 @@ function getPendingPublishDate(documentData: Record<string, any>) {
     : null;
 }
 
+function getPublicationStoreConfig(token: string) {
+  const { projectId, databaseId } = getFirestoreAdminConfig();
+  return {
+    projectId,
+    databaseId,
+    token,
+    baseUrl: getFirestoreBaseUrl(),
+  };
+}
+
+function publicationRecordForPost(
+  documentData: Record<string, any>,
+  state: 'scheduled' | 'requested',
+  attempt = 1,
+): PersistedPublicationRecord {
+  const postId = String(documentData.id || '');
+  const postVersion = normalizeTimestampInput(documentData.updatedAt) || 'unknown';
+  const requestKey = `${postId}:${postVersion}`;
+  return createPersistedPublicationRecord({
+    postId,
+    requestKey,
+    postVersion,
+    publishDate: normalizeTimestampInput(documentData.publishDate),
+    state,
+    attempt,
+    attemptId: `${requestKey}:${attempt}`,
+    buildStatus: 'pending',
+    deploymentStatus: 'pending',
+  });
+}
+
+function publicationRecordResponse(record: PersistedPublicationRecord | null) {
+  if (!record) return null;
+  return {
+    requestKey: record.requestKey,
+    postId: record.postId,
+    postVersion: record.postVersion,
+    state: record.state,
+    attempt: record.attempt,
+    requestedAt: record.requestedAt,
+    publishDate: record.publishDate,
+    ...(record.failedStage ? { failedStage: record.failedStage } : {}),
+    ...(record.error ? { error: record.error } : {}),
+    ...(record.lastAttemptAt ? { lastAttemptAt: record.lastAttemptAt } : {}),
+    ...(record.completedAt ? { completedAt: record.completedAt } : {}),
+    ...(record.attemptId ? { attemptId: record.attemptId } : {}),
+    ...(record.workflowRunId ? { workflowRunId: record.workflowRunId } : {}),
+    ...(record.buildStatus ? { buildStatus: record.buildStatus } : {}),
+    ...(record.deploymentStatus ? { deploymentStatus: record.deploymentStatus } : {}),
+    ...(record.artifactVersion ? { artifactVersion: record.artifactVersion } : {}),
+  };
+}
+
+async function persistPublicationFailure(
+  config: ReturnType<typeof getPublicationStoreConfig>,
+  record: PersistedPublicationRecord,
+  failedStage: 'marker' | 'dispatch',
+  error: string,
+) {
+  return updatePublicationRecord(config, {
+    ...record,
+    state: 'failed',
+    failedStage,
+    error,
+    lastAttemptAt: new Date().toISOString(),
+  });
+}
+
+async function recomputePendingPublicationMarker() {
+  const posts = await listFirestorePosts();
+  const nextPublishDate = getNextPendingPublicationDate(
+    (Array.isArray(posts) ? posts : []).map((post) => ({
+      id: String(post.id || ''),
+      status: typeof post.status === 'string' ? post.status : undefined,
+      publishDate: normalizeTimestampInput(post.publishDate),
+      updatedAt: normalizeTimestampInput(post.updatedAt),
+    }))
+  );
+  return updatePendingPublicationMarker(nextPublishDate);
+}
+
+function getPublicationState(
+  documentData: Record<string, any>,
+  dispatchResult: PublishDispatchResult,
+  pendingPublishDate: string | null,
+): PublicationState {
+  if (pendingPublishDate) return 'scheduled';
+  if (!shouldDispatchImmediatePublication({
+    id: String(documentData.id || ''),
+    status: documentData.status,
+    publishDate: normalizeTimestampInput(documentData.publishDate),
+    updatedAt: normalizeTimestampInput(documentData.updatedAt),
+  })) return 'saved';
+  return dispatchResult.ok ? 'requested' : 'failed';
+}
+
 async function writeFirestorePost(postData: Record<string, any>) {
   const mode: 'create' | 'edit' = postData.id ? 'edit' : 'create';
   const docId = postData.id || Date.now().toString();
   const existingPost = mode === 'edit' ? await getFirestorePost(docId) : null;
   const { documentData } = buildFirestorePayload({ ...postData, id: docId }, mode, existingPost);
-  const normalizedSlug = String(documentData.slug ?? '').trim();
-  if (normalizedSlug) {
-    await assertUniqueSlug(normalizedSlug, docId);
-  }
-  const fields = encodeFirestoreFields(documentData);
   const { projectId, databaseId } = getFirestoreAdminConfig();
-  const updateMask = new URLSearchParams();
-
-  for (const key of Object.keys(documentData).filter((key) => key.trim())) {
-    updateMask.append('updateMask.fieldPaths', key);
-  }
-
-  await firestoreRequest(
-    `projects/${projectId}/databases/${databaseId}/documents/posts/${encodeURIComponent(docId)}?${updateMask.toString()}`,
-    {
-      method: 'PATCH',
-      body: JSON.stringify({ fields }),
-    }
-  );
+  const token = await getAccessToken();
+  await applyPostWithSlugLockTransaction({
+    projectId,
+    databaseId,
+    token,
+    ...(isAdminApiEmulatorMode() ? { baseUrl: getFirestoreBaseUrl() } : {}),
+    post: documentData,
+    mode: mode === 'edit' ? 'update' : 'create',
+    preserveFields: [
+      'createdAt',
+      'authorId',
+      'postViews',
+      'impressions',
+      'clicks',
+      'dailyViews',
+      'dailyImpressions',
+      'dailyClicks',
+      'googleIndexStatus',
+      'naverIndexStatus',
+    ],
+  });
 
   const pendingPublishDate = getPendingPublishDate(documentData);
-  const markerResult = pendingPublishDate
-    ? await updatePendingPublicationMarker(pendingPublishDate)
-    : { ok: true, reason: 'unchanged' as const };
+  const publicationConfig = getPublicationStoreConfig(token);
+  let publicationRecord: PersistedPublicationRecord | null = null;
+  let publicationClaimed = false;
+
+  if (pendingPublishDate) {
+    const candidate = publicationRecordForPost(documentData, 'scheduled', 0);
+    const result = await createPublicationRecordIfAbsent(publicationConfig, candidate);
+    publicationRecord = result.record;
+  } else if (shouldDispatchPublishWorkflow(mode, documentData, existingPost)) {
+    const candidate = publicationRecordForPost(documentData, 'requested', 1);
+    const result = await createPublicationRecordIfAbsent(publicationConfig, candidate);
+    publicationRecord = result.record;
+    publicationClaimed = result.created || !isActivePublicationState(publicationRecord.state);
+  }
+
+  const markerResult = await recomputePendingPublicationMarker();
+  if (!markerResult.ok && publicationRecord) {
+    publicationRecord = await persistPublicationFailure(
+      publicationConfig,
+      publicationRecord,
+      'marker',
+      markerResult.reason,
+    );
+  }
+
   const shouldDispatch = shouldDispatchPublishWorkflow(mode, documentData, existingPost);
-  const dispatchResult = shouldDispatch
+  const dispatchResult = shouldDispatch && markerResult.ok && publicationClaimed
     ? await dispatchPublishWorkflow('save', docId)
     : { ok: true, reason: 'not_required' as const };
-  const publishSyncStatus = !shouldDispatch
+  if (shouldDispatch && markerResult.ok && publicationRecord && publicationClaimed) {
+    publicationRecord = dispatchResult.ok
+      ? await updatePublicationRecord(publicationConfig, {
+        ...publicationRecord,
+        state: 'requested',
+        lastAttemptAt: new Date().toISOString(),
+      })
+      : await persistPublicationFailure(
+        publicationConfig,
+        publicationRecord,
+        'dispatch',
+        dispatchResult.reason,
+      );
+  }
+  const publishSyncStatus = !shouldDispatch || !publicationClaimed
     ? 'not_required'
     : dispatchResult.ok
       ? 'dispatched'
@@ -1028,11 +1169,11 @@ async function writeFirestorePost(postData: Record<string, any>) {
     publishMode: 'manual' as const,
     publishSyncStatus,
     publishSyncReason: dispatchResult.reason,
-    pendingPublicationMarkerStatus: pendingPublishDate
-      ? markerResult.ok ? markerResult.reason : 'failed'
-      : 'not_required',
-    pendingPublicationMarkerReason: pendingPublishDate ? markerResult.reason : 'not_required',
-    nextStep: pendingPublishDate && !markerResult.ok
+    publicationState: publicationRecord?.state || getPublicationState(documentData, dispatchResult, pendingPublishDate),
+    publicationRecord: publicationRecordResponse(publicationRecord),
+    pendingPublicationMarkerStatus: markerResult.ok ? markerResult.reason : 'failed',
+    pendingPublicationMarkerReason: markerResult.reason,
+    nextStep: !markerResult.ok
       ? 'Firestore save completed, but the pending publication marker update failed; retry the scheduled post save.'
       : publishSyncStatus === 'dispatched'
       ? 'GitHub Actions workflow dispatched for JSON export.'
@@ -1044,19 +1185,16 @@ async function writeFirestorePost(postData: Record<string, any>) {
 
 async function deleteFirestorePost(id: string) {
   const { projectId, databaseId } = getFirestoreAdminConfig();
-  try {
-    await firestoreRequest(
-      `projects/${projectId}/databases/${databaseId}/documents/posts/${encodeURIComponent(id)}`,
-      {
-        method: 'DELETE',
-      }
-    );
-  } catch (error: any) {
-    if (!String(error?.message || '').includes('(404)')) {
-      throw error;
-    }
-  }
+  const token = await getAccessToken();
+  await deletePostWithSlugLockTransaction({
+    projectId,
+    databaseId,
+    token,
+    postId: id,
+    ...(isAdminApiEmulatorMode() ? { baseUrl: getFirestoreBaseUrl() } : {}),
+  });
 
+  const markerResult = await recomputePendingPublicationMarker();
   const dispatchResult = await dispatchPublishWorkflow('delete', id);
 
   return {
@@ -1065,9 +1203,139 @@ async function deleteFirestorePost(id: string) {
     publishMode: 'manual' as const,
     publishSyncStatus: dispatchResult.ok ? 'dispatched' : 'failed',
     publishSyncReason: dispatchResult.reason,
-    nextStep: dispatchResult.ok
+    publicationState: dispatchResult.ok ? 'requested' : 'failed',
+    pendingPublicationMarkerStatus: markerResult.ok ? markerResult.reason : 'failed',
+    pendingPublicationMarkerReason: markerResult.reason,
+    nextStep: !markerResult.ok
+      ? 'Firestore delete completed, but the pending publication marker update failed; retry the publication request.'
+      : dispatchResult.ok
       ? 'GitHub Actions workflow dispatched for JSON export.'
       : 'Firestore save completed, but JSON export dispatch failed; check GitHub Actions.',
+  };
+}
+
+async function retryPublication(docId: string) {
+  const post = await getFirestorePost(docId);
+  if (!post) {
+    const error = new Error('Post not found.') as Error & { status?: number };
+    error.status = 404;
+    throw error;
+  }
+
+  const token = await getAccessToken();
+  const publicationConfig = getPublicationStoreConfig(token);
+  const pendingPublishDate = getPendingPublishDate(post);
+  const postVersion = normalizeTimestampInput(post.updatedAt) || 'unknown';
+  const requestKey = `${docId}:${postVersion}`;
+  let publicationRecord = await getPublicationRecord(publicationConfig, requestKey);
+  const markerResult = await recomputePendingPublicationMarker();
+  if (pendingPublishDate) {
+    if (!publicationRecord) {
+      publicationRecord = (await createPublicationRecordIfAbsent(
+        publicationConfig,
+        publicationRecordForPost(post, 'scheduled', 0),
+      )).record;
+    } else if (publicationRecord.state === 'failed' && markerResult.ok) {
+      publicationRecord = await updatePublicationRecord(publicationConfig, {
+        ...publicationRecord,
+        state: 'scheduled',
+        failedStage: undefined,
+        error: undefined,
+        lastAttemptAt: new Date().toISOString(),
+      }, (publicationRecord as any).updateTime);
+    }
+    if (!markerResult.ok && publicationRecord) {
+      publicationRecord = await persistPublicationFailure(publicationConfig, publicationRecord, 'marker', markerResult.reason);
+    }
+    return {
+      publicationState: publicationRecord?.state || 'scheduled' as const,
+      publicationRecord: publicationRecordResponse(publicationRecord),
+      publishSyncStatus: 'not_required' as const,
+      pendingPublicationMarkerStatus: markerResult.ok ? markerResult.reason : 'failed',
+      pendingPublicationMarkerReason: markerResult.reason,
+      nextStep: '예약 발행 marker를 갱신했습니다.',
+    };
+  }
+
+  if (!shouldDispatchImmediatePublication({
+    id: docId,
+    status: post.status,
+    publishDate: normalizeTimestampInput(post.publishDate),
+    updatedAt: normalizeTimestampInput(post.updatedAt),
+  })) {
+    return {
+      publicationState: 'saved' as const,
+      publishSyncStatus: 'not_required' as const,
+      pendingPublicationMarkerStatus: markerResult.ok ? markerResult.reason : 'failed',
+      pendingPublicationMarkerReason: markerResult.reason,
+      nextStep: '현재 게시글은 즉시 발행 대상이 아닙니다.',
+    };
+  }
+
+  let claimed = false;
+  if (!publicationRecord) {
+    const result = await createPublicationRecordIfAbsent(
+      publicationConfig,
+      publicationRecordForPost(post, 'requested', 1),
+    );
+    publicationRecord = result.record;
+    claimed = result.created;
+  } else if (!isActivePublicationState(publicationRecord.state)) {
+    const nextRecord = {
+      ...publicationRecord,
+      state: 'requested' as const,
+      attempt: publicationRecord.attempt + 1,
+      failedStage: undefined,
+      error: undefined,
+      lastAttemptAt: new Date().toISOString(),
+    };
+    try {
+      const claim = await claimPublicationRecord(publicationConfig, nextRecord, true);
+      publicationRecord = claim.record;
+      claimed = claim.claimed;
+    } catch (error: any) {
+      if (error?.status === 400 || error?.status === 409) {
+        publicationRecord = await getPublicationRecord(publicationConfig, requestKey);
+        claimed = false;
+      } else {
+        throw error;
+      }
+    }
+  }
+
+  if (!markerResult.ok && publicationRecord) {
+    publicationRecord = await persistPublicationFailure(publicationConfig, publicationRecord, 'marker', markerResult.reason);
+    return {
+      publicationState: 'failed' as const,
+      publicationRecord: publicationRecordResponse(publicationRecord),
+      publishSyncStatus: 'failed' as const,
+      publishSyncReason: markerResult.reason,
+      pendingPublicationMarkerStatus: 'failed' as const,
+      pendingPublicationMarkerReason: markerResult.reason,
+      nextStep: 'Pending publication marker update failed; retry the publication request.',
+    };
+  }
+
+  const dispatchResult = claimed
+    ? await dispatchPublishWorkflow('save', docId)
+    : { ok: true, reason: 'not_required' as const };
+  if (publicationRecord && claimed) {
+    publicationRecord = dispatchResult.ok
+      ? await updatePublicationRecord(publicationConfig, {
+        ...publicationRecord,
+        state: 'requested',
+        lastAttemptAt: new Date().toISOString(),
+      })
+      : await persistPublicationFailure(publicationConfig, publicationRecord, 'dispatch', dispatchResult.reason);
+  }
+  return {
+    publicationState: publicationRecord?.state || (dispatchResult.ok ? 'requested' as const : 'failed' as const),
+    publicationRecord: publicationRecordResponse(publicationRecord),
+    publishSyncStatus: claimed ? (dispatchResult.ok ? 'dispatched' as const : 'failed' as const) : 'not_required' as const,
+    publishSyncReason: dispatchResult.reason,
+    pendingPublicationMarkerStatus: markerResult.ok ? markerResult.reason : 'failed',
+    pendingPublicationMarkerReason: markerResult.reason,
+    nextStep: dispatchResult.ok ? '발행 Workflow 재시도를 요청했습니다.' : '발행 재시도에 실패했습니다.',
   };
 }
 
@@ -1116,7 +1384,17 @@ export async function GET(request: Request) {
     const id = requestUrl.searchParams.get('id')?.trim();
     if (id) {
       const post = await getFirestorePost(id);
-      return NextResponse.json(post);
+      if (!post) return NextResponse.json(post);
+      const token = await getAccessToken();
+      const postVersion = normalizeTimestampInput(post.updatedAt) || 'unknown';
+      const publicationRecord = await getPublicationRecord(
+        getPublicationStoreConfig(token),
+        `${id}:${postVersion}`,
+      );
+      return NextResponse.json({
+        ...post,
+        publicationRecord: publicationRecordResponse(publicationRecord),
+      });
     }
 
     const exactSlug = requestUrl.searchParams.get('slug')?.trim();
@@ -1160,13 +1438,6 @@ export async function GET(request: Request) {
         });
       }
 
-      console.log('ADMIN POSTS SOURCE DEBUG', {
-        dataSource: 'Firestore posts collection',
-        postsCount: page.posts.length,
-        firstSlug: page.posts[0]?.slug ?? null,
-        pageSize,
-        cursor: cursor || null,
-      });
       return NextResponse.json({
         success: true,
         posts: page.posts,
@@ -1177,11 +1448,6 @@ export async function GET(request: Request) {
     }
 
     const posts = await listFirestorePosts();
-    console.log('ADMIN POSTS SOURCE DEBUG', {
-      dataSource: 'Firestore posts collection',
-      postsCount: Array.isArray(posts) ? posts.length : 0,
-      firstSlug: Array.isArray(posts) ? posts[0]?.slug ?? null : null,
-    });
     return NextResponse.json(posts);
   } catch (error: any) {
     console.error('ADMIN POSTS GET ERROR', error);
@@ -1206,6 +1472,15 @@ export async function POST(request: Request) {
         success: true,
         ...result,
       });
+    }
+
+    if (postData?.action === 'retry-publication') {
+      const id = typeof postData.id === 'string' ? postData.id.trim() : '';
+      if (!id) {
+        return NextResponse.json({ success: false, error: 'ID is required' }, { status: 400 });
+      }
+      const result = await retryPublication(id);
+      return NextResponse.json({ success: true, ...result });
     }
 
     const publishResult = await writeFirestorePost(postData);

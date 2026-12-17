@@ -3,6 +3,14 @@ import { useRef } from 'react';
 import { useRouter } from 'next/navigation';
 import { auth } from '../../firebase';
 import { fetchAdminPosts } from '../../lib/admin-api';
+import { Timestamp } from 'firebase/firestore';
+import {
+  createAdminPost,
+  updateAdminPost,
+  type AdminPostWriteInput,
+} from '../../lib/admin-firestore-writer';
+import { isAdminSlugAvailable } from '../../lib/admin-firestore-reader';
+import { isAdminWriterEmulatorMode } from '../../lib/admin-writer-mode';
 import DOMPurify from 'dompurify';
 import { RichTextEditor } from './RichTextEditor';
 
@@ -677,12 +685,35 @@ export function PostForm({ initialData, postId }: PostFormProps) {
   const [publishMode, setPublishMode] = useState<'now' | 'schedule'>('now');
   const [showPreview, setShowPreview] = useState(false);
   const [toastMessage, setToastMessage] = useState('');
+  const [publicationRetryId, setPublicationRetryId] = useState<string | null>(null);
   const [originalTitle, setOriginalTitle] = useState('');
   const [titleHistory, setTitleHistory] = useState<any[]>([]);
   const [optimizationAnalysis, setOptimizationAnalysis] = useState<OptimizationAnalysis>(getEmptyOptimizationAnalysis());
   const [plannerMetaOpen, setPlannerMetaOpen] = useState(false);
   const [plannerMetaText, setPlannerMetaText] = useState('');
   const [plannerMetaResult, setPlannerMetaResult] = useState<PlannerMetaApplyState | null>(null);
+
+  const handleRetryPublication = async () => {
+    if (!publicationRetryId) return;
+    setLoading(true);
+    try {
+      const response = await fetchAdminPosts('/api/admin/posts', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ action: 'retry-publication', id: publicationRetryId }),
+      });
+      const result = await response.json();
+      if (!response.ok || !result?.success) {
+        throw new Error(result?.error || '발행 재시도에 실패했습니다.');
+      }
+      setPublicationRetryId(result.publicationState === 'failed' ? publicationRetryId : null);
+      showToast(result.publicationState === 'scheduled' ? '예약 발행 marker를 갱신했습니다.' : '발행 재시도 요청이 접수되었습니다.');
+    } catch (error: any) {
+      showToast(`발행 재시도 실패: ${error.message}`);
+    } finally {
+      setLoading(false);
+    }
+  };
   const lastCheckedSlugRef = useRef('');
 
   const showToast = (message: string) => {
@@ -787,6 +818,17 @@ export function PostForm({ initialData, postId }: PostFormProps) {
       return false;
     }
     try {
+      if (isAdminWriterEmulatorMode) {
+        const isAvailable = await isAdminSlugAvailable(normalizedSlug, postId || undefined);
+        lastCheckedSlugRef.current = normalizedSlug;
+        if (!isAvailable) {
+          setSlugError('이미 사용 중인 슬러그입니다.');
+          return false;
+        }
+        setSlugError('');
+        return true;
+      }
+
       const response = await fetchAdminPosts(`/api/admin/posts?slug=${encodeURIComponent(normalizedSlug)}`, { cache: 'no-store' });
       if (!response.ok) {
         throw new Error('게시글 목록을 불러오지 못했습니다.');
@@ -1190,6 +1232,26 @@ export function PostForm({ initialData, postId }: PostFormProps) {
             naverIndexStatus: 'none',
           };
 
+      if (isAdminWriterEmulatorMode) {
+        const writerInput: AdminPostWriteInput = {
+          ...savePayload,
+          publishDate: savePayload.publishDate
+            ? Timestamp.fromDate(new Date(String(savePayload.publishDate)))
+            : null,
+          status: savePayload.status as AdminPostWriteInput['status'],
+          title: String(savePayload.title || ''),
+          slug: String(savePayload.slug || ''),
+          content: String(savePayload.content || ''),
+        };
+        const emulatorPostId = postId || `emulator-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
+        await (postId
+          ? updateAdminPost(emulatorPostId, writerInput)
+          : createAdminPost(emulatorPostId, writerInput));
+        showToast('Emulator 게시글 저장 완료');
+        router.push('/admin/posts');
+        return;
+      }
+
       console.log("POST SAVE DEBUG", {
         mode,
         id: postId || null,
@@ -1218,14 +1280,25 @@ export function PostForm({ initialData, postId }: PostFormProps) {
         ? '게시글 저장 완료. 예약 발행 marker 갱신에 실패했습니다.'
         : result?.publishSyncStatus === 'failed'
         ? '게시글 저장 완료. 공개 JSON 반영 요청에 실패했습니다.'
+        : result?.publicationState === 'scheduled'
+          ? '게시글 저장 완료. 예약 발행 대기 상태입니다.'
+          : result?.publicationState === 'requested'
+            ? '게시글 저장 완료. 발행 요청이 접수되었습니다.'
         : result?.publishSyncStatus === 'not_required' || result?.published === false
           ? '게시글 저장 완료! 공개 반영은 수동입니다.'
           : '게시글 저장 완료!';
+      setPublicationRetryId(
+        result?.pendingPublicationMarkerStatus === 'failed' || result?.publishSyncStatus === 'failed'
+          ? String(result?.docId || postId || '') || null
+          : null
+      );
       showToast(successMessage);
       if (result?.nextStep) {
         console.warn('PUBLISH NEXT STEP:', result.nextStep);
       }
-      router.push('/admin/posts');
+      if (result?.pendingPublicationMarkerStatus !== 'failed' && result?.publishSyncStatus !== 'failed') {
+        router.push('/admin/posts');
+      }
     } catch (error: any) {
       console.error("Error saving post:", error);
       showToast(`저장 실패: ${error.message}`);
@@ -1240,6 +1313,11 @@ export function PostForm({ initialData, postId }: PostFormProps) {
       {toastMessage && (
         <div className="fixed bottom-4 right-4 bg-gray-900 text-white px-6 py-3 rounded-md shadow-lg z-50">
           {toastMessage}
+          {publicationRetryId && (
+            <button type="button" onClick={handleRetryPublication} className="ml-3 underline font-medium">
+              발행 재시도
+            </button>
+          )}
         </div>
       )}
 

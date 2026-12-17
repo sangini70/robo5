@@ -43,7 +43,7 @@ function buildSlugTokens(slug: unknown) {
   }
 
   return normalizedSlug
-    .split('-')
+    .split(/[\s-]+/)
     .filter(Boolean)
     .flatMap((segment) => buildPrefixTokens(segment));
 }

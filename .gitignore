@@ -7,6 +7,7 @@ coverage/
 .env*
 !.env.example
 .next/
+private-data/
 .next/
 .next/
 .next/

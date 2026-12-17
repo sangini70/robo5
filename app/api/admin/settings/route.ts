@@ -1,39 +1,33 @@
 import { NextResponse } from 'next/server';
-import fs from 'fs';
-import path from 'path';
+import { getAuthErrorStatus, requireAdminRequest } from '../../../../src/lib/admin-server-auth';
 
-const SETTINGS_FILE = path.join(process.cwd(), 'public', 'data', 'settings.json');
+function removedResponse() {
+  return NextResponse.json(
+    { success: false, error: 'Legacy plaintext password settings are disabled.' },
+    { status: 410 },
+  );
+}
 
-export async function GET() {
+export async function GET(request: Request) {
   try {
-    if (!fs.existsSync(SETTINGS_FILE)) {
-      return NextResponse.json({ adminPassword: 'admin' });
-    }
-    const content = fs.readFileSync(SETTINGS_FILE, 'utf8');
-    return NextResponse.json(JSON.parse(content));
-  } catch (error: any) {
-    return NextResponse.json({ error: error.message }, { status: 500 });
+    await requireAdminRequest(request);
+    return removedResponse();
+  } catch (error) {
+    return NextResponse.json(
+      { error: error instanceof Error ? error.message : 'Unauthorized' },
+      { status: getAuthErrorStatus(error) },
+    );
   }
 }
 
 export async function POST(request: Request) {
   try {
-    const data = await request.json();
-    const dir = path.dirname(SETTINGS_FILE);
-    if (!fs.existsSync(dir)) {
-      fs.mkdirSync(dir, { recursive: true });
-    }
-    
-    let currentSettings = {};
-    if (fs.existsSync(SETTINGS_FILE)) {
-      currentSettings = JSON.parse(fs.readFileSync(SETTINGS_FILE, 'utf8'));
-    }
-    
-    const newSettings = { ...currentSettings, ...data };
-    fs.writeFileSync(SETTINGS_FILE, JSON.stringify(newSettings, null, 2), 'utf8');
-    
-    return NextResponse.json({ success: true });
-  } catch (error: any) {
-    return NextResponse.json({ success: false, error: error.message }, { status: 500 });
+    await requireAdminRequest(request);
+    return removedResponse();
+  } catch (error) {
+    return NextResponse.json(
+      { error: error instanceof Error ? error.message : 'Unauthorized' },
+      { status: getAuthErrorStatus(error) },
+    );
   }
 }

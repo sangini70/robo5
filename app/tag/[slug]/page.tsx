@@ -5,11 +5,12 @@ import { PostCard } from '@/src/components/PostCard';
 import { createBreadcrumbList } from '@/src/lib/breadcrumb';
 import { cache } from 'react';
 import { getPostsFromJson } from '@/src/lib/posts';
+import { getTagSlug } from '@/src/lib/tag-slug';
 
 export const dynamic = 'force-dynamic';
 
 function slugify(tag: string) {
-  return encodeURIComponent(tag.trim().replace(/\s+/g, '-'));
+  return getTagSlug(tag);
 }
 
 const getPostsByTagSlug = cache(async (slug: string) => {

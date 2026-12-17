@@ -363,7 +363,7 @@ async function main() {
   console.log(`Loaded ${firestorePosts.length} posts from Firestore posts collection.`);
   console.log(`Fetched ${publicPosts.length} published posts from Firestore posts collection.`);
 
-  writeJsonArtifacts(publicPosts);
+  await writeJsonArtifacts(publicPosts);
   console.log('Firestore sync-json complete.');
 }
 

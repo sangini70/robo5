@@ -10,10 +10,20 @@ function normalizeCategoryLabel(value: string) {
   return value.replace(/\s+/g, '').toLowerCase();
 }
 
+function isReviewPlaceholder(value: string) {
+  const normalized = normalizeCategoryLabel(value).toUpperCase();
+  return new Set([
+    'CATEGORYREVIEWREQUIRED',
+    'CATEGORYSLUGREVIEWREQUIRED',
+    'SLUG:CATEGORYSLUGREVIEWREQUIRED',
+    'REVIEWREQUIRED',
+  ]).has(normalized);
+}
+
 export function getCategoryDisplayName(category?: string, categorySlug?: string) {
   const candidates = [categorySlug, category].filter(
     (value): value is string => typeof value === 'string' && value.trim().length > 0,
-  );
+  ).filter((value) => !isReviewPlaceholder(value));
 
   for (const candidate of candidates) {
     const normalizedCandidate = normalizeCategoryLabel(candidate);

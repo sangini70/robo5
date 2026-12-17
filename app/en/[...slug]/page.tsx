@@ -10,6 +10,7 @@ import { ShareButtons } from '@/src/components/ShareButtons';
 import { PostContentRenderer } from '@/src/components/PostContentRenderer';
 import { createBreadcrumbList } from '@/src/lib/breadcrumb';
 import { getCategoryDisplayName } from '@/src/lib/category';
+import { getTagSlug } from '@/src/lib/tag-slug';
 
 export const dynamic = 'force-dynamic';
 
@@ -265,8 +266,12 @@ export default async function EnglishPostPage({ params }: { params: Promise<{ sl
           <article className="lg:col-span-8 max-w-[840px]">
             <header className="mb-10 lg:mb-12">
               <div className="flex items-center gap-4 mb-6">
-                <span className="text-xs uppercase tracking-[0.2em] text-gray-500 font-medium">{categoryLabel}</span>
-                <span className="w-8 h-[1px] bg-gray-300"></span>
+                {categoryLabel && (
+                  <>
+                    <span className="text-xs uppercase tracking-[0.2em] text-gray-500 font-medium">{categoryLabel}</span>
+                    <span className="w-8 h-[1px] bg-gray-300"></span>
+                  </>
+                )}
                 <div className="flex flex-col sm:flex-row sm:items-center gap-1 sm:gap-4 text-xs text-gray-500 font-light">
                   <time dateTime={post.createdAtStr}>?묒꽦?? {post.createdAtStr}</time>
                   {post.createdAtStr !== post.updatedAtStr && (
@@ -327,7 +332,7 @@ export default async function EnglishPostPage({ params }: { params: Promise<{ sl
                 {post.tags.map((tag: string) => (
                   <Link
                     key={tag}
-                    href={`/tag/${encodeURIComponent(tag.trim().replace(/\s+/g, '-'))}`}
+                    href={`/tag/${getTagSlug(tag)}`}
                     className="text-xs font-medium tracking-widest uppercase text-gray-500 border border-gray-200 px-3 py-1.5 rounded-sm hover:bg-gray-50 hover:text-gray-900 hover:border-gray-300 focus:outline-none focus:ring-2 focus:ring-gray-200 active:bg-gray-100 transition-colors"
                   >
                     #{tag}

@@ -19,14 +19,19 @@ This document defines the current operating flow for robo5.
 * **Save Post** means administrator content save to Firestore.
 * **Publish** means generating public JSON artifacts from Firestore and deploying them.
 
-Current manual publish flow:
+Current Firebase Hosting publication flow:
 
-1. run `npm run sync-json`
-2. review generated JSON
-3. `git add`
-4. `git commit`
-5. `git push`
-6. Vercel deploy
+1. Save administrator content to Firestore.
+2. For immediate publication, invoke the authenticated server-side publication broker when it is available. The broker must not expose GitHub credentials to the browser.
+3. The scheduled GitHub Actions workflow runs every 15 minutes and checks `.github/pending-publication.json` before running `npm run sync-json`.
+4. Validate generated JSON and commit only the generated public data and pending marker when they changed.
+5. Build the public static site and the static administrator shell.
+6. Assemble the administrator shell into `firebase-hosting/public`.
+7. Deploy the verified output to the `robo5-public-hosting` Firebase Hosting project.
+
+JSON generation, static build, and Hosting deployment are separate states. A successful Firestore save or JSON generation does not by itself prove that the public Hosting deployment completed.
+
+The authenticated server-side publication broker for immediate publication is a planned server-only component and is not claimed as implemented by this document.
 
 ## API Response Contract
 

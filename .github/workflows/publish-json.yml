@@ -8,6 +8,7 @@ on:
 permissions:
   actions: read
   contents: write
+  id-token: write
 
 concurrency:
   group: publish-json
@@ -31,6 +32,9 @@ jobs:
         with:
           node-version: 20
           cache: npm
+
+      - name: Verify Firebase targets
+        run: node scripts/verify-firebase-targets.mjs
 
       - name: Check scheduled publication gate
         id: gate
@@ -144,3 +148,116 @@ jobs:
       - name: No generated JSON changes
         if: steps.changes.outputs.has_changes != 'true'
         run: echo "No public data changes detected."
+
+  build-and-deploy-hosting:
+    needs: sync-json
+    if: github.ref == 'refs/heads/main' && needs.sync-json.result == 'success'
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout latest main after JSON sync
+        uses: actions/checkout@v4
+        with:
+          ref: main
+          fetch-depth: 1
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 20
+          cache: npm
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Build public static site
+        run: node scripts/build-static-public.mjs
+        env:
+          STATIC_PUBLIC_OUTPUT_DIR: firebase-hosting/public
+
+      - name: Build static admin shell
+        run: node scripts/build-static-admin.mjs
+        env:
+          STATIC_ADMIN_OUTPUT_DIR: firebase-admin-static-out
+
+      - name: Assemble admin shell into Hosting output
+        run: node scripts/assemble-admin-hosting.mjs
+
+      - name: Verify Firebase targets before deploy
+        run: node scripts/verify-firebase-targets.mjs
+
+      - name: Verify publication callback mode
+        run: node scripts/verify-publication-callback-config.mjs
+        env:
+          ROBO5_PUBLICATION_MODE: ${{ vars.ROBO5_PUBLICATION_MODE }}
+          ROBO5_PUBLICATION_CALLBACK_URL: ${{ secrets.ROBO5_PUBLICATION_CALLBACK_URL }}
+          ROBO5_PUBLICATION_CALLBACK_SECRET: ${{ secrets.ROBO5_PUBLICATION_CALLBACK_SECRET }}
+          PUBLICATION_CALLBACK_PAYLOAD_FILE: ${{ runner.temp }}/robo5-publication-callbacks.json
+
+      - name: Create publication artifact manifest
+        run: node scripts/create-publication-artifact-manifest.mjs
+        env:
+          PUBLICATION_ARTIFACT_MANIFEST_FILE: ${{ runner.temp }}/robo5-publication-artifact-manifest.json
+          GITHUB_SHA: ${{ github.sha }}
+
+      - name: Deploy Firebase Hosting production
+        uses: FirebaseExtended/action-hosting-deploy@v0
+        with:
+          repoToken: ${{ secrets.GITHUB_TOKEN }}
+          firebaseServiceAccount: ${{ secrets.FIREBASE_SERVICE_ACCOUNT_ROBO5_PUBLIC_HOSTING }}
+          projectId: robo5-public-hosting
+          channelId: live
+          entryPoint: firebase-hosting
+
+      - name: Generate publication callback payload
+        if: vars.ROBO5_PUBLICATION_MODE == 'complete'
+        run: node scripts/generate-publication-callback-payload.mjs
+        env:
+          FIREBASE_CLIENT_EMAIL: ${{ secrets.FIREBASE_CLIENT_EMAIL }}
+          FIREBASE_PRIVATE_KEY: ${{ secrets.FIREBASE_PRIVATE_KEY }}
+          FIREBASE_PROJECT_ID: ${{ secrets.FIREBASE_PROJECT_ID }}
+          FIREBASE_DATABASE_ID: ${{ vars.FIREBASE_DATABASE_ID }}
+          PUBLICATION_ARTIFACT_MANIFEST_FILE: ${{ runner.temp }}/robo5-publication-artifact-manifest.json
+          PUBLICATION_CALLBACK_PAYLOAD_FILE: ${{ runner.temp }}/robo5-publication-callbacks.json
+          GITHUB_RUN_ID: ${{ github.run_id }}
+
+      - name: Verify generated publication callback payload
+        if: vars.ROBO5_PUBLICATION_MODE == 'complete'
+        run: node scripts/verify-publication-callback-config.mjs
+        env:
+          ROBO5_PUBLICATION_MODE: complete
+          ROBO5_PUBLICATION_CALLBACK_REQUIRE_PAYLOAD: 'true'
+          ROBO5_PUBLICATION_CALLBACK_URL: ${{ secrets.ROBO5_PUBLICATION_CALLBACK_URL }}
+          ROBO5_PUBLICATION_CALLBACK_SECRET: ${{ secrets.ROBO5_PUBLICATION_CALLBACK_SECRET }}
+          PUBLICATION_CALLBACK_PAYLOAD_FILE: ${{ runner.temp }}/robo5-publication-callbacks.json
+
+      - name: Authenticate callback to Cloud Run
+        if: vars.ROBO5_PUBLICATION_MODE == 'complete'
+        id: callback-auth
+        uses: google-github-actions/auth@v3
+        with:
+          workload_identity_provider: ${{ vars.ROBO5_WIF_PROVIDER }}
+          service_account: ${{ vars.ROBO5_CALLBACK_SERVICE_ACCOUNT }}
+          token_format: id_token
+          id_token_audience: ${{ vars.ROBO5_PUBLICATION_CALLBACK_AUDIENCE }}
+          id_token_include_email: true
+
+      - name: Send publication callbacks
+        if: vars.ROBO5_PUBLICATION_MODE == 'complete'
+        run: node scripts/send-publication-callbacks.mjs
+        env:
+          ROBO5_PUBLICATION_CALLBACK_URL: ${{ secrets.ROBO5_PUBLICATION_CALLBACK_URL }}
+          ROBO5_PUBLICATION_CALLBACK_SECRET: ${{ secrets.ROBO5_PUBLICATION_CALLBACK_SECRET }}
+          PUBLICATION_CALLBACK_PAYLOAD_FILE: ${{ runner.temp }}/robo5-publication-callbacks.json
+          ROBO5_PUBLICATION_CALLBACK_ID_TOKEN: ${{ steps.callback-auth.outputs.id_token }}
+          ROBO5_PUBLICATION_CALLBACK_REQUIRE_ID_TOKEN: 'true'
+
+      - name: Record publication status
+        if: always()
+        run: |
+          {
+            echo "### ROBO5 publication pipeline"
+            echo "- JSON generation and repository sync: ${{ needs.sync-json.result }}"
+            echo "- Static build and Hosting deployment job: ${{ job.status }}"
+            echo "- Hosting project: robo5-public-hosting"
+          } >> "$GITHUB_STEP_SUMMARY"

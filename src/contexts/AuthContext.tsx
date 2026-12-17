@@ -42,13 +42,8 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
         console.error('Error checking admin role:', error);
       }
 
-      const adminByEmail = firebaseUser.emailVerified && firebaseUser.email === 'luganopizza@gmail.com';
-
       setUser(firebaseUser);
-      console.log("ADMIN UID", firebaseUser?.uid);
-      console.log("ADMIN EMAIL", firebaseUser?.email);
-      console.log("ADMIN VERIFIED", firebaseUser?.emailVerified);
-      setIsAdmin(adminByRole || adminByEmail);
+      setIsAdmin(adminByRole);
       setLoading(false);
     });
 

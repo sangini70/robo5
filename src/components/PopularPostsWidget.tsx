@@ -21,7 +21,7 @@ export function PopularPostsWidget({ currentPostId }: { currentPostId?: string }
     const fetchPosts = async () => {
       setLoading(true);
       try {
-        const response = await fetch('/data/posts.json');
+        const response = await fetch('/data/popular-posts.json');
         if (!response.ok) {
           throw new Error('Failed to fetch posts data');
         }

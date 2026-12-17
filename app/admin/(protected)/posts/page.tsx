@@ -3,6 +3,10 @@
 import React, { useEffect, useRef, useState } from 'react';
 import Link from 'next/link';
 import { fetchAdminPosts } from '@/src/lib/admin-api';
+import { listAdminPosts, searchAdminPosts } from '@/src/lib/admin-firestore-reader';
+import { deleteAdminPost } from '@/src/lib/admin-firestore-writer';
+import { isAdminWriterEmulatorMode } from '@/src/lib/admin-writer-mode';
+import type { DocumentData, QueryDocumentSnapshot } from 'firebase/firestore';
 
 type AdminDateParts = {
   date: string;
@@ -46,8 +50,8 @@ export default function AdminPosts() {
   const [searchPage, setSearchPage] = useState(1);
   const [naverFilter, setNaverFilter] = useState<'all' | 'unrequested' | 'requested'>('all');
   const [currentPage, setCurrentPage] = useState(1);
-  const [pageCursors, setPageCursors] = useState<(string | null)[]>([null]);
-  const [nextCursor, setNextCursor] = useState<string | null>(null);
+  const [pageCursors, setPageCursors] = useState<(QueryDocumentSnapshot<DocumentData> | null)[]>([null]);
+  const [nextCursor, setNextCursor] = useState<QueryDocumentSnapshot<DocumentData> | null>(null);
   const [hasMore, setHasMore] = useState(false);
   const [toastMessage, setToastMessage] = useState('');
   const [restoreLoading, setRestoreLoading] = useState(false);
@@ -59,7 +63,7 @@ export default function AdminPosts() {
   const [restoreApplyResult, setRestoreApplyResult] = useState<any | null>(null);
   const ADMIN_PAGE_SIZE = 10;
 
-  const loadPosts = async (options: { cursor?: string | null; pageNumber?: number; search?: string | null } = {}) => {
+  const loadPosts = async (options: { cursor?: QueryDocumentSnapshot<DocumentData> | null; pageNumber?: number; search?: string | null } = {}) => {
     const searchTerm = typeof options.search === 'string' ? options.search.trim() : '';
     const isSearchMode = Boolean(searchTerm);
     const pageNumber = options.pageNumber ?? (isSearchMode ? searchPage : currentPage);
@@ -72,71 +76,18 @@ export default function AdminPosts() {
     try {
       setLoading(true);
 
-      const params = new URLSearchParams();
-
       if (isSearchMode) {
-        params.set('search', searchTerm);
-      } else {
-        params.set('limit', String(ADMIN_PAGE_SIZE));
-      }
-
-      if (!isSearchMode && cursor) {
-        params.set('cursor', cursor);
-      }
-
-      const requestUrl = `/api/admin/posts?${params.toString()}`;
-      const response = await fetchAdminPosts(requestUrl);
-      const data = await response.json();
-
-      if (!response.ok || (data && data.success === false)) {
-        const message = data?.message || data?.error || '관리자 목록 로딩 실패: 데이터를 불러오지 못했습니다.';
-        console.error('ADMIN POSTS API ERROR', data);
-        if (isSearchMode) {
-          setSearchResults([]);
-          setSearchPage(pageNumber);
-        } else {
-          setPosts([]);
-          setNextCursor(null);
-          setHasMore(false);
-        }
-        setLoadError(message);
-        return false;
-      }
-
-      let nextPosts: any[] = [];
-      let nextPageCursor: string | null = null;
-      let nextHasMore = false;
-
-      if (Array.isArray(data)) {
-        nextPosts = data;
-      } else if (data && Array.isArray(data.posts)) {
-        nextPosts = data.posts;
-        nextPageCursor = typeof data.nextCursor === 'string' && data.nextCursor.trim() ? data.nextCursor : null;
-        nextHasMore = Boolean(data.hasMore);
-      } else {
-        console.error('ADMIN POSTS API INVALID RESPONSE', data);
-        if (isSearchMode) {
-          setSearchResults([]);
-          setSearchPage(pageNumber);
-        } else {
-          setPosts([]);
-          setNextCursor(null);
-          setHasMore(false);
-        }
-        setLoadError('관리자 목록 로딩 실패: 잘못된 응답 형식입니다.');
-        return false;
-      }
-
-      if (isSearchMode) {
+        const nextPosts = await searchAdminPosts(searchTerm);
         const totalPages = Math.max(1, Math.ceil(nextPosts.length / ADMIN_PAGE_SIZE));
         setSearchResults(nextPosts);
         setSearchPage(Math.min(pageNumber, totalPages));
         setNextCursor(null);
         setHasMore(false);
       } else {
-        setPosts(nextPosts);
-        setNextCursor(nextPageCursor);
-        setHasMore(nextHasMore);
+        const page = await listAdminPosts(cursor, ADMIN_PAGE_SIZE);
+        setPosts(page.posts);
+        setNextCursor(page.nextCursor);
+        setHasMore(page.hasMore);
         setCurrentPage(pageNumber);
         setPageCursors((prev) => {
           const next = [...prev];
@@ -192,6 +143,31 @@ export default function AdminPosts() {
     restoreInputRef.current?.click();
   };
 
+  const handleBackup = async () => {
+    try {
+      const response = await fetchAdminPosts('/api/admin/backup/posts');
+      if (!response.ok) {
+        const result = await response.json().catch(() => null);
+        throw new Error(result?.error || 'Backup failed.');
+      }
+
+      const blob = await response.blob();
+      const disposition = response.headers.get('content-disposition') || '';
+      const filenameMatch = disposition.match(/filename=([^;]+)/i);
+      const filename = filenameMatch?.[1]?.trim() || 'firestore-posts-backup.json';
+      const url = URL.createObjectURL(blob);
+      const link = document.createElement('a');
+      link.href = url;
+      link.download = filename;
+      document.body.appendChild(link);
+      link.click();
+      link.remove();
+      URL.revokeObjectURL(url);
+    } catch (error: any) {
+      showToast(error instanceof Error ? error.message : 'Backup failed.');
+    }
+  };
+
   const handleRestoreFileChange = async (event: React.ChangeEvent<HTMLInputElement>) => {
     const file = event.target.files?.[0];
     if (!file) {
@@ -209,7 +185,7 @@ export default function AdminPosts() {
     try {
       const rawText = await file.text();
       const parsed = JSON.parse(rawText);
-      const response = await fetch('/api/admin/restore/posts', {
+      const response = await fetchAdminPosts('/api/admin/restore/posts', {
         method: 'POST',
         headers: {
           'Content-Type': 'application/json',
@@ -246,7 +222,7 @@ export default function AdminPosts() {
     setRestoreApplyResult(null);
 
     try {
-      const response = await fetch('/api/admin/restore/posts', {
+      const response = await fetchAdminPosts('/api/admin/restore/posts', {
         method: 'POST',
         headers: {
           'Content-Type': 'application/json',
@@ -486,7 +462,11 @@ export default function AdminPosts() {
   const confirmDelete = async () => {
     if (postToDelete) {
       try {
-        await fetchAdminPosts(`/api/admin/posts?id=${postToDelete}`, { method: 'DELETE' });
+        if (isAdminWriterEmulatorMode) {
+          await deleteAdminPost(postToDelete);
+        } else {
+          await fetchAdminPosts(`/api/admin/posts?id=${postToDelete}`, { method: 'DELETE' });
+        }
         // Refresh list
         await refreshCurrentView();
       } catch (error) {
@@ -558,9 +538,7 @@ export default function AdminPosts() {
         </Link>
         <button
           type="button"
-          onClick={() => {
-            window.location.href = '/api/admin/backup/posts';
-          }}
+          onClick={handleBackup}
           className="inline-flex items-center justify-center px-6 py-2.5 text-sm font-medium rounded-md text-gray-900 bg-white border border-gray-300 hover:bg-gray-50 transition-colors shrink-0"
         >
           백업

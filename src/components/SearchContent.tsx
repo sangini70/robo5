@@ -5,6 +5,7 @@ import { useSearchParams, useRouter } from 'next/navigation';
 import { PostCard } from '@/src/components/PostCard';
 import { MainLayout } from '@/src/components/MainLayout';
 import { Search } from 'lucide-react';
+import { getCategoryDisplayName } from '@/src/lib/category';
 
 interface SearchContentProps {
   initialPosts?: any[];
@@ -30,6 +31,7 @@ function normalizePosts(posts: any[]) {
 
       return {
         ...post,
+        category: getCategoryDisplayName(post.category, post.categorySlug),
         date: `${yyyy}.${mm}.${dd} ${hh}:${min}`,
       };
     });

@@ -1,6 +1,7 @@
 import { Metadata } from 'next';
 import { SearchContent } from '@/src/components/SearchContent';
-import { getPostsFromJson } from '@/src/lib/posts';
+import { getSearchPostsFromJson } from '@/src/lib/posts';
+import { getCategoryDisplayName } from '@/src/lib/category';
 
 export const metadata: Metadata = {
   title: '寃??| robo-advisor.kr',
@@ -31,5 +32,9 @@ export const metadata: Metadata = {
 };
 
 export default function SearchPage() {
-  return <SearchContent initialPosts={getPostsFromJson()} />;
+  const initialPosts = getSearchPostsFromJson().map((post: any) => ({
+    ...post,
+    category: getCategoryDisplayName(post.category, post.categorySlug),
+  }));
+  return <SearchContent initialPosts={initialPosts} />;
 }

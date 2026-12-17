@@ -32,6 +32,19 @@ export function getPostsFromJson() {
   }
 }
 
+export function getSearchPostsFromJson() {
+  const filePath = path.join(process.cwd(), 'public', 'data', 'search-posts.json');
+  try {
+    if (!fs.existsSync(filePath)) {
+      return getPostsFromJson();
+    }
+    return JSON.parse(fs.readFileSync(filePath, 'utf8'));
+  } catch (error) {
+    console.error('Error reading search-posts.json:', error);
+    return [];
+  }
+}
+
 export function getFlowIndex() {
   try {
     const filePath = path.join(process.cwd(), 'public', 'data', 'flow-index.json');

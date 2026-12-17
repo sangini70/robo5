@@ -1,0 +1,35 @@
+name: Verify Static Hosting Pipeline
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 20
+          cache: npm
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: TypeScript check
+        run: npx tsc --noEmit
+
+      - name: Next.js build
+        run: npm run build
+
+      - name: Verify isolated JSON, static, and Hosting pipeline
+        run: node --import tsx scripts/verify-static-hosting-pipeline.mjs
+
+      - name: Confirm deployment is intentionally not run
+        run: echo "Firebase Hosting deployment is intentionally excluded from this verification workflow."

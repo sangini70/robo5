@@ -2,9 +2,10 @@
 
 import React, { useEffect, useState } from 'react';
 import { useRouter } from 'next/navigation';
-import { GoogleAuthProvider, signInWithPopup, signOut } from 'firebase/auth';
+import { GoogleAuthProvider, signInWithEmailAndPassword, signInWithPopup, signOut } from 'firebase/auth';
 import { useAuth } from '@/src/contexts/AuthContext';
 import { auth } from '@/src/firebase';
+import { isAdminWriterEmulatorMode } from '@/src/lib/admin-writer-mode';
 
 const googleProvider = new GoogleAuthProvider();
 
@@ -13,6 +14,8 @@ export default function AdminLogin() {
   const { user, isAdmin, loading } = useAuth();
   const [error, setError] = useState('');
   const [checkingPassword, setCheckingPassword] = useState(false);
+  const [testEmail, setTestEmail] = useState('');
+  const [testPassword, setTestPassword] = useState('');
 
   useEffect(() => {
     if (user && isAdmin) {
@@ -43,6 +46,21 @@ export default function AdminLogin() {
     setError('');
   };
 
+  const handleEmulatorLogin = async (event: React.FormEvent<HTMLFormElement>) => {
+    event.preventDefault();
+    setCheckingPassword(true);
+    setError('');
+
+    try {
+      await signInWithEmailAndPassword(auth, testEmail, testPassword);
+    } catch (err: any) {
+      console.error('Emulator sign-in failed:', err);
+      setError(err?.message || 'Emulator login failed.');
+    } finally {
+      setCheckingPassword(false);
+    }
+  };
+
   return (
     <div className="min-h-screen flex flex-col items-center justify-center bg-gray-50 text-gray-900 font-sans">
       <div className="w-full max-w-md p-8 bg-white rounded-lg shadow-sm border border-gray-200 text-center">
@@ -56,6 +74,40 @@ export default function AdminLogin() {
 
         {!user ? (
           <div className="space-y-4">
+            {isAdminWriterEmulatorMode && (
+              <form onSubmit={handleEmulatorLogin} className="space-y-3 text-left">
+                <p className="text-xs text-amber-700 bg-amber-50 border border-amber-200 rounded-md p-3">
+                  Emulator test login only. This form is disabled outside the isolated test project.
+                </p>
+                <label className="block text-sm text-gray-700">
+                  Test email
+                  <input
+                    type="email"
+                    value={testEmail}
+                    onChange={(event) => setTestEmail(event.target.value)}
+                    className="mt-1 w-full rounded-md border border-gray-300 px-3 py-2"
+                    required
+                  />
+                </label>
+                <label className="block text-sm text-gray-700">
+                  Test password
+                  <input
+                    type="password"
+                    value={testPassword}
+                    onChange={(event) => setTestPassword(event.target.value)}
+                    className="mt-1 w-full rounded-md border border-gray-300 px-3 py-2"
+                    required
+                  />
+                </label>
+                <button
+                  type="submit"
+                  disabled={checkingPassword}
+                  className="w-full inline-flex items-center justify-center px-8 py-3.5 text-sm font-medium rounded-md text-white bg-amber-700 hover:bg-amber-800 transition-colors disabled:opacity-50"
+                >
+                  {checkingPassword ? 'Signing in...' : 'Sign in to Emulator'}
+                </button>
+              </form>
+            )}
             <p className="text-sm text-gray-500 font-light">
               Google 계정으로 관리자 로그인해 주세요.
             </p>
