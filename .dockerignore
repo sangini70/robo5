@@ -26,6 +26,8 @@ ssr-debug.log
 !.env.example
 Dockerfile*
 docker-compose*.yml
-scripts
+scripts/*
+!scripts/
+!scripts/generate-list-thumbnails.mjs
 docs
 *.md

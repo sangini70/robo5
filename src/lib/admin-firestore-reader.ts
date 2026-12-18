@@ -19,6 +19,42 @@ import { buildSearchToken } from './admin-search';
 
 export type AdminFirestorePost = DocumentData & { id: string };
 
+const ADMIN_DATE_FIELDS = ['createdAt', 'publishDate', 'updatedAt'] as const;
+
+export function normalizeAdminDateValue(value: unknown): string | null {
+  if (value === null || value === undefined || value === '') return null;
+
+  if (typeof value === 'string') {
+    const parsed = new Date(value);
+    return Number.isNaN(parsed.getTime()) ? null : parsed.toISOString();
+  }
+
+  if (value instanceof Date) {
+    return Number.isNaN(value.getTime()) ? null : value.toISOString();
+  }
+
+  if (typeof (value as { toDate?: unknown })?.toDate === 'function') {
+    const parsed = (value as { toDate: () => Date }).toDate();
+    return parsed instanceof Date && !Number.isNaN(parsed.getTime())
+      ? parsed.toISOString()
+      : null;
+  }
+
+  return null;
+}
+
+export function normalizeAdminPostDates<T extends Record<string, any>>(post: T): T {
+  const normalized: Record<string, any> = { ...post };
+
+  for (const field of ADMIN_DATE_FIELDS) {
+    if (Object.prototype.hasOwnProperty.call(post, field)) {
+      normalized[field] = normalizeAdminDateValue(post[field]);
+    }
+  }
+
+  return normalized as T;
+}
+
 export type AdminPostPage = {
   posts: AdminFirestorePost[];
   nextCursor: QueryDocumentSnapshot<DocumentData> | null;
@@ -49,14 +85,16 @@ export async function assertAdminUser(user: User = auth.currentUser as User): Pr
 }
 
 function withId(snapshot: QueryDocumentSnapshot<DocumentData>): AdminFirestorePost {
-  return { id: snapshot.id, ...snapshot.data() };
+  return normalizeAdminPostDates({ id: snapshot.id, ...snapshot.data() });
 }
 
 /** Reads one post. Firestore Rules decide whether a draft is readable. */
 export async function readAdminPost(postId: string): Promise<AdminFirestorePost | null> {
   await assertAdminUser();
   const snapshot = await getDoc(doc(db, 'posts', postId));
-  return snapshot.exists() ? { id: snapshot.id, ...snapshot.data() } : null;
+  return snapshot.exists()
+    ? normalizeAdminPostDates({ id: snapshot.id, ...snapshot.data() })
+    : null;
 }
 
 /** Performs the advisory slug check used by the Emulator-only PostForm path. */
