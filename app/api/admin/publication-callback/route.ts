@@ -6,6 +6,7 @@ import {
   type PublicationStoreConfig,
 } from '../../../../src/lib/admin-publication-store';
 import { getFirestoreServerAccessToken } from '../../../../src/lib/server-google-auth';
+import { isAdminServiceRuntime } from '../../../../src/lib/admin-service-runtime';
 
 type CallbackPayload = {
   requestKey: string;
@@ -80,6 +81,8 @@ async function getCurrentPostVersion(config: PublicationStoreConfig, postId: str
 }
 
 export async function POST(request: Request) {
+  if (isAdminServiceRuntime()) return errorResponse('Not found.', 404);
+
   const secret = process.env.ROBO5_PUBLICATION_CALLBACK_SECRET;
   if (!secret) return errorResponse('Publication callback is not configured.', 503);
 

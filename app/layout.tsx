@@ -1,6 +1,7 @@
 import '@/src/index.css';
 import { Metadata } from 'next';
 import Script from 'next/script';
+import { shouldLoadAdSense } from '@/src/lib/admin-service-runtime';
 
 export const metadata: Metadata = {
   title: '로보어드바이저·ETF·환율 정보 정리 | robo-advisor.kr',
@@ -37,20 +38,23 @@ export default function RootLayout({
   children: React.ReactNode;
 }) {
   const isProduction = process.env.NODE_ENV === 'production';
+  const loadAdSense = shouldLoadAdSense();
 
   return (
     <html lang="ko">
       <body>
         <div className="min-h-screen flex flex-col font-sans">
+          {loadAdSense && (
+            <Script
+              id="adsense-auto-ads"
+              async
+              strategy="afterInteractive"
+              src="https://pagead2.googlesyndication.com/pagead/js/adsbygoogle.js?client=ca-pub-6091782335427561"
+              crossOrigin="anonymous"
+            />
+          )}
           {isProduction && (
             <>
-              <Script
-                id="adsense-auto-ads"
-                async
-                strategy="afterInteractive"
-                src="https://pagead2.googlesyndication.com/pagead/js/adsbygoogle.js?client=ca-pub-6091782335427561"
-                crossOrigin="anonymous"
-              />
               <Script
                 id="ga4-tag"
                 async

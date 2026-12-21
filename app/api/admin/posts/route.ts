@@ -1089,6 +1089,7 @@ async function writeFirestorePost(postData: Record<string, any>) {
   const docId = postData.id || Date.now().toString();
   const existingPost = mode === 'edit' ? await getFirestorePost(docId) : null;
   const { documentData } = buildFirestorePayload({ ...postData, id: docId }, mode, existingPost);
+  await assertUniqueSlug(String(documentData.slug || ''), String(docId));
   const { projectId, databaseId } = getFirestoreAdminConfig();
   const token = await getAccessToken();
   await applyPostWithSlugLockTransaction({

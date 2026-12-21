@@ -8,6 +8,13 @@
     ],
     "cleanUrls": false,
     "trailingSlash": false,
+    "redirects": [
+      {
+        "source": "/admin{,/**}",
+        "destination": "https://robo5-admin-bu6a4fhipq-uw.a.run.app/admin/posts",
+        "type": 302
+      }
+    ],
     "rewrites": [
       {
         "source": "/admin/posts/*/edit",
