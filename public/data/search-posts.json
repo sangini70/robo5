@@ -1,21 +1,6 @@
 [
   {
     "status": "published",
-    "id": "1797778513979",
-    "slug": "11111111111111111",
-    "title": "11111111111111111",
-    "language": "ko",
-    "publishDate": "2026-12-20T14:56:00.000Z",
-    "createdAt": "2026-12-20T14:55:15.794Z",
-    "postViews": 0,
-    "thumbnail": "",
-    "category": "환율",
-    "categorySlug": "",
-    "description": "",
-    "tags": []
-  },
-  {
-    "status": "published",
     "id": "1794054433503",
     "slug": "brokerage-cash-cma-protection",
     "title": "증권계좌의 예수금과 CMA 자금은 어떻게 보호되는가",
@@ -25,10 +10,10 @@
     "postViews": 0,
     "thumbnail": "https://robo-advisor.kr/thumbnails/brokerage-cash-cma-protection.webp",
     "thumbnailMeta": {
-      "source": "",
-      "title": "증권계좌 현금성 자금 보호 장치",
       "alt": "증권계좌 예수금과 CMA 상품별 보호 구조 비교",
-      "caption": ""
+      "caption": "",
+      "source": "",
+      "title": "증권계좌 현금성 자금 보호 장치"
     },
     "category": "SLUG: CATEGORY SLUG REVIEW REQUIRED",
     "categorySlug": "",
@@ -54,10 +39,10 @@
     "postViews": 1,
     "thumbnail": "https://robo-advisor.kr/thumbnails/bank-deposit-protection.webp",
     "thumbnailMeta": {
-      "title": "예금자보호 1억 원 적용 기준",
+      "source": "",
       "caption": "",
-      "alt": "1억 원으로 상향된 예금자보호 한도와 동일 금융회사 합산 방식 안내",
-      "source": ""
+      "title": "예금자보호 1억 원 적용 기준",
+      "alt": "1억 원으로 상향된 예금자보호 한도와 동일 금융회사 합산 방식 안내"
     },
     "category": "경제 기초",
     "categorySlug": "",
