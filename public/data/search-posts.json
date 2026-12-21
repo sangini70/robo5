@@ -26,9 +26,9 @@
     "thumbnail": "https://robo-advisor.kr/thumbnails/brokerage-cash-cma-protection.webp",
     "thumbnailMeta": {
       "source": "",
-      "caption": "",
       "title": "증권계좌 현금성 자금 보호 장치",
-      "alt": "증권계좌 예수금과 CMA 상품별 보호 구조 비교"
+      "alt": "증권계좌 예수금과 CMA 상품별 보호 구조 비교",
+      "caption": ""
     },
     "category": "SLUG: CATEGORY SLUG REVIEW REQUIRED",
     "categorySlug": "",
@@ -54,10 +54,10 @@
     "postViews": 1,
     "thumbnail": "https://robo-advisor.kr/thumbnails/bank-deposit-protection.webp",
     "thumbnailMeta": {
-      "source": "",
-      "caption": "",
       "title": "예금자보호 1억 원 적용 기준",
-      "alt": "1억 원으로 상향된 예금자보호 한도와 동일 금융회사 합산 방식 안내"
+      "caption": "",
+      "alt": "1억 원으로 상향된 예금자보호 한도와 동일 금융회사 합산 방식 안내",
+      "source": ""
     },
     "category": "경제 기초",
     "categorySlug": "",
